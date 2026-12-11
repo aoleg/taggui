@@ -2,8 +2,10 @@
 The JSON caption of the command-line captioner: one object per image in the
 MOSS-Image form (`caption.long`, `caption.medium`, `caption.short`, plus
 `watermark` and `borders`), found in a model's answer, checked, and written
-as three sidecars: `<stem>.json` (the whole object), `<stem>.txt`
-(caption.long) and `<stem>.short` (caption.short, one line).
+as four sidecars: `<stem>.json` (the whole object), `<stem>.txt`
+(caption.long), `<stem>.short` (caption.short, one line) and
+`<stem>.caption` (caption.medium). The plain-text mode writes the answer
+alone, as `<stem>.txt`.
 """
 import codecs
 import json
@@ -14,6 +16,7 @@ CAPTION_FIELDS = ('long', 'medium', 'short')
 JSON_SUFFIX = '.json'
 LONG_SUFFIX = '.txt'
 SHORT_SUFFIX = '.short'
+MEDIUM_SUFFIX = '.caption'
 
 
 def read_text_file(path: Path) -> str:
@@ -132,29 +135,41 @@ def one_line(text: str) -> str:
     return ' '.join(text.split())
 
 
-def get_sidecar_paths(image_path: Path) -> tuple[Path, Path, Path]:
-    """The `.json`, `.txt` and `.short` sidecars of an image."""
+def get_sidecar_paths(image_path: Path) -> tuple[Path, Path, Path, Path]:
+    """The `.json`, `.txt`, `.short` and `.caption` sidecars of an image."""
     return (image_path.with_suffix(JSON_SUFFIX),
             image_path.with_suffix(LONG_SUFFIX),
-            image_path.with_suffix(SHORT_SUFFIX))
+            image_path.with_suffix(SHORT_SUFFIX),
+            image_path.with_suffix(MEDIUM_SUFFIX))
+
+
+def clean_text(text: str) -> str:
+    """A caption as it is written: no outer whitespace, LF line ends."""
+    return text.strip().replace('\r\n', '\n').replace('\r', '\n')
+
+
+def write_text(path: Path, text: str):
+    # `newline=''` keeps the LF line ends on Windows.
+    with open(path, 'w', encoding='utf-8', newline='') as file:
+        file.write(text)
 
 
 def write_caption_sidecars(image_path: Path, caption_json: dict):
     """
-    Write the three sidecars of an image, the `.json` last: it marks the
+    Write the four sidecars of an image, the `.json` last: it marks the
     image as done, so a run that is killed between the writes leaves no
     `.json` and does the image again.
     """
-    json_path, long_path, short_path = get_sidecar_paths(image_path)
+    json_path, long_path, short_path, medium_path = get_sidecar_paths(
+        image_path)
     caption = caption_json['caption']
-    long_text = caption['long'].strip().replace('\r\n', '\n')
-    short_text = one_line(caption['short'])
-    # `newline=''` keeps the LF line ends on Windows.
-    with open(long_path, 'w', encoding='utf-8', newline='') as long_file:
-        long_file.write(long_text)
-    with open(short_path, 'w', encoding='utf-8', newline='') as short_file:
-        short_file.write(short_text)
-    with open(json_path, 'w', encoding='utf-8', newline='') as json_file:
-        json_file.write(json.dumps(caption_json, ensure_ascii=False,
-                                   indent=2))
-        json_file.write('\n')
+    write_text(long_path, clean_text(caption['long']))
+    write_text(short_path, one_line(caption['short']))
+    write_text(medium_path, clean_text(caption['medium']))
+    write_text(json_path,
+               json.dumps(caption_json, ensure_ascii=False, indent=2) + '\n')
+
+
+def write_text_sidecar(image_path: Path, answer: str):
+    """Write a model's answer, as it is, as the `.txt` of an image."""
+    write_text(image_path.with_suffix(LONG_SUFFIX), clean_text(answer))

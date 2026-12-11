@@ -2,17 +2,26 @@
 Command-line captioning with the auto-captioner's request path and settings,
 without the window.
 
-    python taggui/run_cli.py <folder> [--sysprompt FILE] [--mainprompt FILE]
+    python taggui/run_cli.py <folder> [--captions json|txt]
+                                     [--sysprompt FILE] [--mainprompt FILE]
                                      [--url URL] [--model NAME] ...
 
-Every image under the folder that has no `<stem>.json` sidecar is sent to the
-endpoint of `settings.ini` with the prompts of the `prompts` folder. The
-answer is one JSON object in the MOSS-Image form with `caption.long`,
-`caption.medium` and `caption.short`; it is written as `<stem>.json`, with
-`caption.long` as `<stem>.txt` and `caption.short` as `<stem>.short`. An
-existing `.txt` or `.short` is copied to `<folder>_backup` first, once. A
-run that stops is continued by starting it again: images with a `.json` are
-skipped.
+Every image under the folder that is not captioned yet is sent to the
+endpoint of `settings.ini` with the prompts of the `prompts` folder.
+
+`--captions json` (the default): the answer is one JSON object in the
+MOSS-Image form with `caption.long`, `caption.medium` and `caption.short`;
+it is written as `<stem>.json`, with `caption.long` as `<stem>.txt`,
+`caption.short` as `<stem>.short` and `caption.medium` as `<stem>.caption`.
+An image with a `.json` is captioned.
+
+`--captions txt`: the answer is written as it is to `<stem>.txt`, unchecked.
+An image is captioned when it has a `.txt` and the log's last captioning of
+it was a `txt` one.
+
+An existing sidecar is copied to `<folder>_backup` before it is overwritten,
+once. A run that stops is continued by starting it again: captioned images
+are skipped.
 """
 import argparse
 import csv
@@ -23,7 +32,7 @@ import signal
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import perf_counter
 from urllib.parse import urlsplit
 
@@ -34,12 +43,13 @@ from auto_captioning.captioning_model import (CaptioningModel,
                                               REQUEST_TIMEOUT_SECONDS,
                                               make_generation_parameters,
                                               replace_template_variables)
-from auto_captioning.json_caption import (describe_json_error,
+from auto_captioning.json_caption import (clean_text, describe_json_error,
                                           extract_json_object,
                                           get_caption_json_error,
                                           get_sidecar_paths, one_line,
                                           read_text_file,
-                                          write_caption_sidecars)
+                                          write_caption_sidecars,
+                                          write_text, write_text_sidecar)
 from models.image_list_model import get_file_paths, get_image_suffixes
 from utils.dataset_tools import BACKUP_MARK, BACKUP_SUFFIX, get_taggui_root
 from utils.image import Image
@@ -55,8 +65,12 @@ SAMPLE_PREFIX = 'sample_'
 MAX_ANSWER_ATTEMPTS = 3
 LOG_DIRNAME = '_caption'
 LOG_FILE_NAME = 'log.csv'
-LOG_FIELDS = ['time', 'path', 'status', 'style', 'attempts', 'reason',
-              'seconds', 'model', 'prompts']
+LOG_FIELDS = ['time', 'path', 'status', 'captions', 'style', 'attempts',
+              'reason', 'seconds', 'model', 'prompts']
+# The caption modes; a log row from before the `captions` column is `json`.
+CAPTIONS_JSON = 'json'
+CAPTIONS_TXT = 'txt'
+CAPTION_MODES = (CAPTIONS_JSON, CAPTIONS_TXT)
 LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1', '[::1]'}
 
 
@@ -64,12 +78,17 @@ LOOPBACK_HOSTS = {'localhost', '127.0.0.1', '::1', '[::1]'}
 class Run:
     folder: Path
     backup_directory: Path
+    captions: str = CAPTIONS_JSON
     model_name: str = ''
     prompts_digest: str = ''
     # The images (relative POSIX paths) an earlier run captioned, from the
     # log: their `.txt` and `.short` are this tool's own output, not
     # originals, so a redo does not back them up.
     captioned_before: set[str] = field(default_factory=set)
+    # The caption mode of the last successful captioning of each stem, from
+    # the log, by relative POSIX path without the suffix: two images of one
+    # stem share their sidecars.
+    last_captions: dict[str, str] = field(default_factory=dict)
     done: int = 0
     skipped: list[tuple[Path, str]] = field(default_factory=list)
     retried: int = 0
@@ -80,14 +99,21 @@ class Run:
 def parse_arguments(argv) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog='run.bat',
-        description='Caption every image under a folder that has no .json '
-                    'sidecar, with the auto-captioner\'s endpoint and the '
-                    'prompts of the prompts folder. Writes <stem>.json, '
-                    '<stem>.txt (caption.long) and <stem>.short '
-                    '(caption.short).')
+        description='Caption every image under a folder that is not '
+                    'captioned yet, with the auto-captioner\'s endpoint and '
+                    'the prompts of the prompts folder.')
     parser.add_argument('folder', type=Path,
                         help='the dataset folder, searched with its '
                              'subfolders')
+    parser.add_argument('--captions', choices=CAPTION_MODES,
+                        default=CAPTIONS_JSON,
+                        help='json (default): the answer must be a '
+                             'MOSS-Image JSON object; writes <stem>.json, '
+                             '<stem>.txt (caption.long), <stem>.short '
+                             '(caption.short) and <stem>.caption '
+                             '(caption.medium). txt: writes the answer as it '
+                             'is to <stem>.txt, unchecked; give a prompt '
+                             'that asks for plain text with --mainprompt')
     parser.add_argument('--sysprompt', type=Path, metavar='FILE',
                         help=f'the system prompt file (default '
                              f'{PROMPTS_DIRNAME}/{SYSTEM_PROMPT_FILE_NAME})')
@@ -170,28 +196,81 @@ def read_record(image_path: Path) -> str:
     return text_path.read_text(encoding='utf-8', errors='replace').strip()
 
 
-def list_images(folder: Path, settings) -> tuple[list[Path], list[Path]]:
-    """The images under the folder: those to caption and those that have a
-    `.json` already, each sorted by path."""
+def list_images(run: Run, settings) -> tuple[list[Path], list[Path]]:
+    """The images under the folder: those to caption and those that are
+    captioned already in the run's mode, each sorted by path."""
     hide_underscore_folders = settings.value(
         'hide_underscore_folders',
         defaultValue=DEFAULT_SETTINGS['hide_underscore_folders'], type=bool)
     image_suffixes = get_image_suffixes(settings)
     image_paths = sorted(
-        path for path in get_file_paths(folder, hide_underscore_folders)
+        path for path in get_file_paths(run.folder, hide_underscore_folders)
         if path.suffix.lower() in image_suffixes)
-    to_do = [path for path in image_paths if not has_json(path)]
-    captioned = [path for path in image_paths if has_json(path)]
+    to_do = [path for path in image_paths if not is_captioned(run, path)]
+    captioned = [path for path in image_paths if is_captioned(run, path)]
     return to_do, captioned
 
 
-def has_json(image_path: Path) -> bool:
-    return get_sidecar_paths(image_path)[0].is_file()
+def is_captioned(run: Run, image_path: Path) -> bool:
+    """
+    Whether an image is done in the run's mode. `json`: it has a `.json`,
+    unless a `txt` run captioned it after that (its `.txt` is no longer
+    caption.long). `txt`: it has a `.txt` and the last captioning of it was
+    a `txt` one; a `.txt` from elsewhere is a reference, not a result.
+    """
+    json_path, long_path, _, _ = get_sidecar_paths(image_path)
+    last = run.last_captions.get(stem_key(run, image_path))
+    if run.captions == CAPTIONS_TXT:
+        return last == CAPTIONS_TXT and long_path.is_file()
+    return json_path.is_file() and last != CAPTIONS_TXT
 
 
-def files_to_back_up(image_path: Path) -> list[Path]:
-    _, long_path, short_path = get_sidecar_paths(image_path)
-    return [path for path in (long_path, short_path) if path.is_file()]
+def stem_key(run: Run, image_path: Path) -> str:
+    return image_path.relative_to(run.folder).with_suffix('').as_posix()
+
+
+def done_label(run: Run) -> str:
+    """What marks a captioned image, for the messages."""
+    if run.captions == CAPTIONS_TXT:
+        return 'a .txt from a --captions txt run'
+    return 'a .json'
+
+
+def files_to_back_up(run: Run, image_path: Path) -> list[Path]:
+    _, long_path, short_path, medium_path = get_sidecar_paths(image_path)
+    paths = ((long_path,) if run.captions == CAPTIONS_TXT
+             else (long_path, short_path, medium_path))
+    return [path for path in paths if path.is_file()]
+
+
+def find_missing_medium(captioned: list[Path]) -> list[tuple[Path, str]]:
+    """
+    The `.caption` files to write for captioned images that have none: a
+    `.json` from before the `.caption` sidecar, or one whose `.caption` was
+    deleted. Each comes with `caption.medium` of its `.json`; a `.json` that
+    is not a caption object (from another tool) is left alone.
+    """
+    missing = {}
+    for image_path in captioned:
+        json_path, _, _, medium_path = get_sidecar_paths(image_path)
+        if medium_path in missing or medium_path.is_file():
+            continue
+        try:
+            caption_json = json.loads(read_text_file(json_path))
+        except (OSError, ValueError):
+            continue
+        if get_caption_json_error(caption_json) is None:
+            missing[medium_path] = clean_text(
+                caption_json['caption']['medium'])
+    return list(missing.items())
+
+
+def write_missing_medium(missing: list[tuple[Path, str]]):
+    def write():
+        for medium_path, text in missing:
+            write_text(medium_path, text)
+
+    write_with_deferred_interrupt(write)
 
 
 def ensure_backup_directory(run: Run):
@@ -207,29 +286,56 @@ def get_log_path(run: Run) -> Path:
     return run.backup_directory / LOG_DIRNAME / LOG_FILE_NAME
 
 
-def read_captioned_before(run: Run) -> set[str]:
-    """The images the log says an earlier run captioned."""
+def read_log(run: Run):
+    """
+    Fill `run.captioned_before` and `run.last_captions` from the log: the
+    images an earlier run captioned, and the mode of the last captioning of
+    each.
+    """
     log_path = get_log_path(run)
     if not log_path.is_file():
-        return set()
+        return
     with open(log_path, encoding='utf-8-sig', newline='') as log_file:
-        return {row['path'] for row in csv.DictReader(log_file)
-                if row.get('status') == 'ok'}
+        for row in csv.DictReader(log_file):
+            if row.get('status') != 'ok':
+                continue
+            run.captioned_before.add(row['path'])
+            key = PurePosixPath(row['path']).with_suffix('').as_posix()
+            run.last_captions[key] = row.get('captions') or CAPTIONS_JSON
+
+
+def upgrade_log(log_path: Path):
+    """
+    Rewrite a log from before the `captions` column with today's columns;
+    its rows were all `json` runs.
+    """
+    with open(log_path, encoding='utf-8-sig', newline='') as log_file:
+        reader = csv.DictReader(log_file)
+        if 'captions' in (reader.fieldnames or []):
+            return
+        rows = list(reader)
+    for row in rows:
+        row['captions'] = CAPTIONS_JSON
+    with open(log_path, 'w', encoding='utf-8-sig', newline='') as log_file:
+        writer = csv.DictWriter(log_file, fieldnames=LOG_FIELDS,
+                                extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def back_up(run: Run, image_path: Path) -> list[Path]:
     """
-    Copy the `.txt` and `.short` of an image that are about to be
-    overwritten to `<folder>_backup/<same relative path>`. A backup that
-    exists is kept: it is the untouched original. An image this tool
-    captioned before (its `.json` was deleted to redo it) is not backed up:
-    its files are this tool's output, and the original, if there was one, is
-    in the backup folder already. Returns the paths copied.
+    Copy the sidecars of an image that are about to be overwritten to
+    `<folder>_backup/<same relative path>`. A backup that exists is kept: it
+    is the untouched original. An image this tool captioned before (redone,
+    or captioned again in the other mode) is not backed up: its files are
+    this tool's output, and the original, if there was one, is in the backup
+    folder already. Returns the paths copied.
     """
     copied = []
     if image_path.relative_to(run.folder).as_posix() in run.captioned_before:
         return copied
-    for path in files_to_back_up(image_path):
+    for path in files_to_back_up(run, image_path):
         destination = run.backup_directory / path.relative_to(run.folder)
         if destination.is_file():
             continue
@@ -245,6 +351,8 @@ def write_log_rows(run: Run, rows: list[dict]):
     log_path = get_log_path(run)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     is_new = not log_path.is_file() or log_path.stat().st_size == 0
+    if not is_new:
+        upgrade_log(log_path)
     # A BOM on a new file, so that Excel shows Cyrillic.
     with open(log_path, 'a', encoding='utf-8-sig' if is_new else 'utf-8',
               newline='') as log_file:
@@ -258,7 +366,8 @@ def log_row(run: Run, image_path: Path, status: str, style: str,
             attempts: int, reason: str, seconds: float) -> dict:
     return {'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'path': image_path.relative_to(run.folder).as_posix(),
-            'status': status, 'style': style, 'attempts': attempts,
+            'status': status, 'captions': run.captions, 'style': style,
+            'attempts': attempts,
             'reason': reason, 'seconds': f'{seconds:.1f}',
             'model': run.model_name, 'prompts': run.prompts_digest}
 
@@ -298,7 +407,8 @@ def caption_one(run: Run, model: CaptioningModel, image_path: Path,
     relative_path = image_path.relative_to(run.folder).as_posix()
     reason = ''
     is_endpoint_failure = True
-    caption_json = None
+    # The JSON object (`json`) or the answer (`txt`) to write.
+    result = None
     attempts = 0
     for attempts in range(1, MAX_ANSWER_ATTEMPTS + 1):
         try:
@@ -307,20 +417,27 @@ def caption_one(run: Run, model: CaptioningModel, image_path: Path,
             reason = str(skip)
             is_endpoint_failure = skip.is_endpoint_failure
             break
-        caption_json = extract_json_object(answer)
-        reason = get_caption_json_error(caption_json) or ''
-        if not reason:
-            break
-        if caption_json is None:
-            reason = f'{reason}: {describe_json_error(answer)}'
-        caption_json = None
-        reason = f'{reason}; answer: {" ".join(answer.split())[:200]}'
+        if run.captions == CAPTIONS_TXT:
+            # Unchecked, but an empty answer is no caption.
+            if answer.strip():
+                result = answer
+                break
+            reason = 'the answer is empty'
+        else:
+            caption_json = extract_json_object(answer)
+            reason = get_caption_json_error(caption_json) or ''
+            if not reason:
+                result = caption_json
+                break
+            if caption_json is None:
+                reason = f'{reason}: {describe_json_error(answer)}'
+            reason = f'{reason}; answer: {" ".join(answer.split())[:200]}'
         if attempts < MAX_ANSWER_ATTEMPTS:
             run.retried += 1
             print(f'Asking again for {image_path.name}: {reason}')
     seconds = perf_counter() - start_time
     run.seconds += seconds
-    if caption_json is None:
+    if result is None:
         run.skipped.append((image_path, reason))
         print(f'[{index:>{len(str(total))}}/{total}] {relative_path}: skipped, '
               f'{reason}')
@@ -330,23 +447,33 @@ def caption_one(run: Run, model: CaptioningModel, image_path: Path,
 
     def write():
         copied = back_up(run, image_path)
-        write_caption_sidecars(image_path, caption_json)
+        if run.captions == CAPTIONS_TXT:
+            write_text_sidecar(image_path, result)
+        else:
+            write_caption_sidecars(image_path, result)
+        # In `txt` mode the log row is what marks the image as done, so it
+        # is written with the sidecar, under the same deferred interrupt.
+        write_log_rows(run, [log_row(run, image_path, 'ok', style, attempts,
+                                     '', seconds)])
         for path in copied:
             print(f'    backed up {path.name} to {path.parent}')
 
     write_with_deferred_interrupt(write)
     run.done += 1
     run.captioned_before.add(relative_path)
+    run.last_captions[stem_key(run, image_path)] = run.captions
+    if run.captions == CAPTIONS_TXT:
+        shown, details = one_line(result)[:200], f'{seconds:.1f} s'
+    else:
+        shown = one_line(result['caption']['short'])
+        details = f'{seconds:.1f} s, {style}'
     print(f'[{index:>{len(str(total))}}/{total}] {relative_path} '
-          f'({seconds:.1f} s, {style}): '
-          f'{one_line(caption_json["caption"]["short"])}')
-    write_log_rows(run, [log_row(run, image_path, 'ok', style, attempts, '',
-                                 seconds)])
+          f'({details}): {shown}')
     return True
 
 
 def print_summary(run: Run, to_do_count: int):
-    remaining = len(list_images(run.folder, get_settings())[0])
+    remaining = len(list_images(run, get_settings())[0])
     if run.done:
         print(f'Captioned {run.done} {pluralize("image", run.done)} in '
               f'{run.seconds:.0f} s ({run.seconds / run.done:.1f} s/image)'
@@ -361,10 +488,11 @@ def print_summary(run: Run, to_do_count: int):
         print('The run stopped early.')
     if remaining:
         print(f'{remaining} {pluralize("image", remaining)} under {run.folder} '
-              f'still {"has" if remaining == 1 else "have"} no .json. Run the '
-              f'same command again to continue.')
+              f'still {"has" if remaining == 1 else "have"} no '
+              f'{done_label(run)[2:]}. Run the same command again to '
+              f'continue.')
     elif to_do_count:
-        print(f'Every image under {run.folder} has a .json.')
+        print(f'Every image under {run.folder} has {done_label(run)}.')
 
 
 def main(argv=None) -> int:
@@ -418,28 +546,46 @@ def main(argv=None) -> int:
     if error_message:
         raise SystemExit(error_message)
 
-    to_do, captioned = list_images(folder, settings)
-    if args.limit is not None:
-        to_do = to_do[:max(args.limit, 0)]
     run = Run(folder=folder,
               backup_directory=folder.with_name(folder.name + BACKUP_SUFFIX),
-              prompts_digest=prompts_digest)
-    run.captioned_before = read_captioned_before(run)
+              captions=args.captions, prompts_digest=prompts_digest)
+    read_log(run)
+    to_do, captioned = list_images(run, settings)
+    if args.limit is not None:
+        to_do = to_do[:max(args.limit, 0)]
     print(f'{len(to_do) + len(captioned)} images under {folder}, '
-          f'{len(captioned)} with a .json already, {len(to_do)} to do'
+          f'{len(captioned)} with {done_label(run)} already, {len(to_do)} to '
+          f'do'
           f'{f" (limited to {args.limit})" if args.limit is not None else ""}'
           '.')
+    if run.captions == CAPTIONS_TXT:
+        print('Captions: txt, the answer is written to <stem>.txt unchecked.')
+    else:
+        print('Captions: json, written to <stem>.json, .txt (long), .short '
+              'and .caption (medium).')
     print(f'Endpoint {base_url}, reasoning '
           f'{"on" if allow_reasoning else "off"}, {max_tokens} max tokens, '
           f'{caption_settings["request_timeout"]:.0f} s timeout.')
     print(f'System prompt: {system_prompt_path if system_prompt else "none"}')
     print(f'Main prompt: {main_prompt_path} (prompts {prompts_digest})')
-    print(f'Short caption styles: '
-          f'{", ".join(f"{letter} {share}%" for letter, share in STYLE_SHARES)}'
-          '.')
+    if run.captions == CAPTIONS_JSON or '{style}' in main_prompt:
+        shares = ', '.join(f'{letter} {share}%'
+                           for letter, share in STYLE_SHARES)
+        print(f'Short caption styles: {shares}.')
     if not is_loopback(base_url):
         print(f'The images are sent to {urlsplit(base_url).hostname}, which '
               f'is not this computer.')
+    if run.captions == CAPTIONS_JSON:
+        missing_medium = find_missing_medium(captioned)
+        if missing_medium:
+            count = len(missing_medium)
+            if args.dry_run:
+                print(f'{count} {pluralize("image", count)} with a .json '
+                      f'but no .caption would get one, from caption.medium.')
+            else:
+                write_missing_medium(missing_medium)
+                print(f'Wrote {count} .caption {pluralize("file", count)} '
+                      f'from caption.medium of the existing .json.')
     if not to_do:
         print('Nothing to do.')
         return 0
@@ -450,7 +596,7 @@ def main(argv=None) -> int:
             path for image_path in to_do
             if image_path.relative_to(folder).as_posix()
             not in run.captioned_before
-            for path in files_to_back_up(image_path)
+            for path in files_to_back_up(run, image_path)
             if not (run.backup_directory
                     / path.relative_to(folder)).is_file()))
         print(f'{len(to_back_up)} {pluralize("file", len(to_back_up))} would '
@@ -475,11 +621,11 @@ def main(argv=None) -> int:
     consecutive_skips = 0
     try:
         for index, image_path in enumerate(to_do, 1):
-            if has_json(image_path):
+            if is_captioned(run, image_path):
                 # Another image of the same stem was captioned before it.
                 print(f'[{index}/{len(to_do)}] '
-                      f'{image_path.relative_to(folder).as_posix()}: a .json '
-                      f'exists now, skipped')
+                      f'{image_path.relative_to(folder).as_posix()}: '
+                      f'{done_label(run)} exists now, skipped')
                 continue
             result = caption_one(run, model, image_path, main_prompt, index,
                                  len(to_do))

@@ -12,7 +12,10 @@ if not exist venv (
 call venv\Scripts\activate.bat
 
 rem With no arguments: the window. With arguments: the command-line
-rem captioner, which takes them unchanged (run.bat <folder> --help).
+rem captioner, which takes them unchanged (run.bat <folder> --help):
+rem   run.bat <folder> [--captions json|txt] [options]
+rem --captions json (default) writes .json, .txt, .short and .caption from
+rem the model's JSON; --captions txt writes the answer as it is to .txt.
 if "%~1"=="" (
     python taggui\run_gui.py
 ) else (

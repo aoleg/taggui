@@ -127,30 +127,50 @@ model's sampling behavior.
 `run.bat <folder>` captions a dataset without the window, with the endpoint
 and sampling settings of the Auto-Captioner and the prompts of the `prompts`
 folder. It walks the folder and its subfolders (skipping the folders of the
-dataset tools, as the image list does) and sends every image that has no
-`<stem>.json` sidecar to the model. The model answers with one JSON object
-in the form of the
+dataset tools, as the image list does) and sends every image that is not
+captioned yet to the model. `--captions` picks what the model answers and
+what is written.
+
+`--captions json` (the default): the model answers with one JSON object in
+the form of the
 [MOSS-Image caption prompt](https://github.com/OpenMOSS/MOSS-Image/blob/main/USERGUIDE.md):
 `caption.long`, `caption.medium`, `caption.short`, plus `watermark` boxes
-and `borders`. The run writes three sidecars per image:
+and `borders`. An answer without the three captions is asked for again,
+three times in all. The run writes four sidecars per image:
 
-- `<stem>.json`: the whole answer. `caption.medium`, the watermark boxes and
-  the borders live only here.
+- `<stem>.json`: the whole answer. The watermark boxes and the borders live
+  only here.
 - `<stem>.txt`: `caption.long`.
-- `<stem>.short`: `caption.short`, one line. A trainer that reads any
-  caption extension (Ostris AI Toolkit) can train the same folder once with
-  `caption_ext: txt` and once with `caption_ext: short`.
+- `<stem>.short`: `caption.short`, one line.
+- `<stem>.caption`: `caption.medium`.
 
-An existing `.txt` or `.short` is copied to `<folder>_backup`, next to the
-dataset folder and under the same relative path, before it is overwritten.
-A backup is made once and never replaced, so it stays the original; the
-image list's `Undo` restores it. A run that stops (Ctrl+C, a crash, the
-server going down) is continued by starting the same command again: images
-with a `.json` are skipped. To redo an image, delete its `.json`. A CSV log
-of every image goes to `<folder>_backup\_caption\log.csv`.
+A trainer that reads any caption extension (Ostris AI Toolkit) can train
+the same folder with `caption_ext: txt`, `short` or `caption`. An image
+with a `.json` is captioned; to redo it, delete its `.json`. A captioned
+image that has no `.caption` (captioned before this sidecar existed, or its
+`.caption` deleted) gets one from `caption.medium` of its `.json` at the
+start of the run, without a request; a `.json` that is not a caption object
+is left alone.
+
+`--captions txt`: the model's answer is written as it is to `<stem>.txt`,
+without a check of its form (only an empty answer is asked for again). Give
+a prompt that asks for plain text with `--mainprompt`. No `.json` is
+written, so the log marks the images done: an image is captioned when it
+has a `.txt` and its last captioning in the log was a `txt` one. To redo
+it, delete its `.txt`. An image captioned in one mode is captioned again by
+a run in the other.
+
+An existing sidecar that the run writes (`.txt`, `.short`, `.caption`) is
+copied to `<folder>_backup`, next to the dataset folder and under the same
+relative path, before it is overwritten. A backup is made once and never
+replaced, so it stays the original; the image list's `Undo` restores it. A
+run that stops (Ctrl+C, a crash, the server going down) is continued by
+starting the same command again: captioned images are skipped. A CSV log of
+every image, with the mode, goes to `<folder>_backup\_caption\log.csv`.
 
 ```
 run.bat D:\photos
+run.bat D:\photos --captions txt --mainprompt plain_caption.txt
 run.bat D:\photos --dry-run
 run.bat D:\photos --limit 10 --reasoning --max-tokens 16384
 run.bat D:\photos --sysprompt my_system.txt --mainprompt my_prompt.txt
